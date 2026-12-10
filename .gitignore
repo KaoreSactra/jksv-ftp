@@ -1,0 +1,10 @@
+build/
+out/
+*.elf
+*.nso
+*.nsp
+*.npdm
+*.nacp
+*.ovl
+*.map
+*.lst
