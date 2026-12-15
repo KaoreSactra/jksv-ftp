@@ -47,6 +47,12 @@
 #define FILE_BUFFERSIZE 0x8000
 #define CMD_BUFFERSIZE 0x1000
 
+/* jksv-ftp: limites para um cliente que sumiu (wifi caiu, PC dormiu) nao segurar a sessao para sempre */
+#define CLOSE_WAIT_MS 3000      /* espera o outro lado terminar de receber antes de fechar */
+#define SEND_TIMEOUT_S 10       /* resposta que o cliente nao le */
+#define DATA_IDLE_MS 30000      /* transferencia sem andar */
+#define SESSION_IDLE_MS 300000  /* sessao sem comandos */
+
 int LISTEN_PORT;
 //#define LISTEN_PORT 5000
 #ifdef _3DS
@@ -159,6 +165,7 @@ struct ftp_session_t
     int pasv_fd;                     /*!< listen socket for PASV */
     int data_fd;                     /*!< socket for data transfer */
     time_t timestamp;                /*!< time from last command */
+    uint64_t last_active;            /*!< jksv-ftp: ultima atividade, em ms (now_ms) */
     session_flags_t flags;           /*!< session flags */
     xfer_dir_mode_t dir_mode;        /*!< dir transfer mode */
     session_mlst_flags_t mlst_flags; /*!< session MLST flags */
@@ -317,6 +324,13 @@ next_data_port(void)
 #endif
 }
 
+/*! jksv-ftp: relogio monotonico em ms (nao muda quando o usuario acerta a hora) */
+static uint64_t
+now_ms(void)
+{
+    return armTicksToNs(armGetSystemTick()) / 1000000ULL;
+}
+
 /*! set a socket to non-blocking
  *
  *  @param[in] fd socket
@@ -392,6 +406,7 @@ ftp_closesocket(int fd,
     struct sockaddr_in addr;
     socklen_t addrlen = sizeof(addr);
     struct pollfd pollinfo;
+    bool peer_closed = false;
 
     //  console_print("0x%X\n", socketGetLastBsdResult());
 
@@ -413,24 +428,38 @@ ftp_closesocket(int fd,
         if (rc != 0)
             console_print(RED "shutdown: %d %s\n" RESET, errno, strerror(errno));
 
-        /* wait for client to close connection */
-        pollinfo.fd = fd;
-        pollinfo.events = POLLIN;
-        pollinfo.revents = 0;
-        rc = poll(&pollinfo, 1, 250);
-        if (rc < 0)
-            console_print(RED "poll: %d %s\n" RESET, errno, strerror(errno));
+        /* jksv-ftp: wait for the client to finish and close. Before, 250 ms and a reset: on a slow
+         * wifi the end of the file was still on its way and was thrown away. */
+        char drain[64];
+        const uint64_t limit = now_ms() + CLOSE_WAIT_MS;
+        while (!peer_closed)
+        {
+            const uint64_t now = now_ms();
+            if (now >= limit)
+                break;
+            pollinfo.fd = fd;
+            pollinfo.events = POLLIN;
+            pollinfo.revents = 0;
+            rc = poll(&pollinfo, 1, (int)(limit - now));
+            if (rc <= 0)
+                break;
+            if (!(pollinfo.revents & POLLIN) || recv(fd, drain, sizeof(drain), 0) <= 0)
+                peer_closed = true;
+        }
     }
 
-    /* set linger to 0 */
-    struct linger linger;
-    linger.l_onoff = 1;
-    linger.l_linger = 0;
-    rc = setsockopt(fd, SOL_SOCKET, SO_LINGER,
-                    &linger, sizeof(linger));
-    if (rc != 0)
-        console_print(RED "setsockopt: SO_LINGER %d %s\n" RESET,
-                      errno, strerror(errno));
+    /* set linger to 0: frees the socket at once. Only when nothing is left to deliver. */
+    if (!connected || peer_closed)
+    {
+        struct linger linger;
+        linger.l_onoff = 1;
+        linger.l_linger = 0;
+        rc = setsockopt(fd, SOL_SOCKET, SO_LINGER,
+                        &linger, sizeof(linger));
+        if (rc != 0)
+            console_print(RED "setsockopt: SO_LINGER %d %s\n" RESET,
+                          errno, strerror(errno));
+    }
 
     /* close socket */
     rc = close(fd);
@@ -1238,19 +1267,34 @@ ftp_session_new(int listen_fd)
     if (new_fd < 0)
     {
         console_print(RED "accept: %d %s\n" RESET, errno, strerror(errno));
+        /* jksv-ftp: one client giving up, or no socket free right now, must not restart the server
+         * and drop everybody else */
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR || errno == ECONNABORTED
+            || errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM)
+            return 0;
         return -1;
     }
 
     console_print(CYAN "accepted connection from %s:%u\n" RESET,
                   inet_ntoa(addr.sin_addr), ntohs(addr.sin_port));
 
+    /* a client that stops reading must not freeze the server */
+    {
+        const struct timeval timeout = {.tv_sec = SEND_TIMEOUT_S, .tv_usec = 0};
+        if (setsockopt(new_fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) != 0)
+            console_print(RED "setsockopt: SO_SNDTIMEO %d %s\n" RESET, errno, strerror(errno));
+    }
+
     /* allocate a new session */
     session = (ftp_session_t*)calloc(1, sizeof(ftp_session_t));
     if (session == NULL)
     {
+        /* out of memory: tell this client to come back, keep the others */
+        static const char busy[] = "421 Busy, try again\r\n";
         console_print(RED "failed to allocate session\n" RESET);
+        send(new_fd, busy, sizeof(busy) - 1, 0);
         ftp_closesocket(new_fd, true);
-        return -1;
+        return 0;
     }
 
     /* initialize session */
@@ -1264,6 +1308,7 @@ ftp_session_new(int listen_fd)
     session->user_ok = false;
     session->pass_ok = false;
     session->led = get_session_led_setting();
+    session->last_active = now_ms();
 
     /* link to the sessions list */
     if (sessions == NULL)
@@ -1286,7 +1331,7 @@ ftp_session_new(int listen_fd)
         console_print(RED "getsockname: %d %s\n" RESET, errno, strerror(errno));
         ftp_send_response(session, 451, "Failed to get connection info\r\n");
         ftp_session_destroy(session);
-        return -1;
+        return 0;
     }
 
     session->cmd_fd = new_fd;
@@ -1697,8 +1742,26 @@ ftp_session_poll(ftp_session_t* session)
         console_print(RED "poll: %d %s\n" RESET, errno, strerror(errno));
         ftp_session_close_cmd(session);
     }
+    else if (rc == 0)
+    {
+        /* jksv-ftp: nothing happened: give up on a client that is gone */
+        const uint64_t idle = now_ms() - session->last_active;
+        if (session->state != COMMAND_STATE && idle > DATA_IDLE_MS)
+        {
+            ftp_session_set_state(session, COMMAND_STATE, CLOSE_PASV | CLOSE_DATA);
+            ftp_send_response(session, 426, "Data connection timed out\r\n");
+            session->last_active = now_ms();
+        }
+        else if (session->state == COMMAND_STATE && idle > SESSION_IDLE_MS)
+        {
+            ftp_send_response(session, 421, "Idle for too long, closing\r\n");
+            ftp_session_close_cmd(session);
+        }
+    }
     else if (rc > 0)
     {
+        session->last_active = now_ms();
+
         /* check the command socket */
         if (pollinfo[0].revents != 0)
         {
@@ -1757,7 +1820,10 @@ ftp_session_poll(ftp_session_t* session)
                     console_print(YELLOW "data_fd: revents=0x%08X\n" RESET, pollinfo[1].revents);
 
                 /* we need to transfer data */
-                if (pollinfo[1].revents & (POLLERR | POLLHUP))
+                /* jksv-ftp: a client that sent everything and closed still has data for us to read */
+                if ((session->flags & SESSION_RECV) && (pollinfo[1].revents & POLLIN))
+                    ftp_session_transfer(session);
+                else if (pollinfo[1].revents & (POLLERR | POLLHUP))
                 {
                     ftp_session_set_state(session, COMMAND_STATE, CLOSE_PASV | CLOSE_DATA);
                     ftp_send_response(session, 426, "Data connection failed\r\n");
@@ -2035,6 +2101,7 @@ void ftp_exit(void)
     /* stop listening for new clients */
     if (listenfd >= 0)
         ftp_closesocket(listenfd, false);
+    listenfd = -1;
 
     /* deinitialize socket driver */
     console_render();
@@ -2049,12 +2116,39 @@ void ftp_post_exit(void)
  *
  *  @returns whether to keep looping
  */
+/*! jksv-ftp: whether the console slept since the last call: the clock moved more than the tick (which is
+ *  expected to stop during sleep; where it does not, this just never fires).
+ *  The old listening socket may never hear from anyone again after that. */
+static bool
+woke_up(void)
+{
+    static uint64_t last_tick = 0, last_clock = 0;
+    const uint64_t tick = now_ms();
+    if (last_tick != 0 && tick - last_tick < 2000)
+        return false;
+
+    u64 clock = 0;
+    if (R_FAILED(timeGetCurrentTime(TimeType_LocalSystemClock, &clock)))
+        return false;
+    const int64_t gap = last_tick == 0 ? 0
+        : (int64_t)(clock - last_clock) - (int64_t)((tick - last_tick) / 1000);
+    last_tick = tick;
+    last_clock = clock;
+    return gap > 15;
+}
+
 loop_status_t
 ftp_loop(void)
 {
     int rc;
     struct pollfd pollinfo;
     ftp_session_t* session;
+
+    if (woke_up())
+    {
+        console_print(YELLOW "back from sleep, restarting the server\n" RESET);
+        return LOOP_RESTART;
+    }
 
     /* we will poll for new client connections */
     pollinfo.fd = listenfd;
@@ -2542,9 +2636,13 @@ store_transfer(ftp_session_t* session)
                 console_print(RED "recv: %d %s\n" RESET, errno, strerror(errno));
             }
 
+            /* jksv-ftp: up to 32 KB still sit in the stdio buffer; only confirm once they are on the SD */
+            const bool flushed = fflush(session->fp) == 0;
             ftp_session_set_state(session, COMMAND_STATE, CLOSE_PASV | CLOSE_DATA);
 
-            if (rc == 0)
+            if (rc == 0 && !flushed)
+                ftp_send_response(session, 451, "Failed to write file\r\n");
+            else if (rc == 0)
                 ftp_send_response(session, 226, "OK\r\n");
             else
                 ftp_send_response(session, 426, "Connection broken during transfer\r\n");
